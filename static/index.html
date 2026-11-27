@@ -222,6 +222,50 @@
   .presets { display: flex; gap: 4px; flex-wrap: wrap; }
   .presets button { font-size: 11px; padding: 2px 8px; }
   .modal pre { font-size: 11px; background: var(--plane); border: 1px solid var(--border); border-radius: 6px; padding: 8px; white-space: pre-wrap; word-break: break-all; }
+  /* Ask Claude drawer */
+  .ask-btn { border-color: color-mix(in srgb, #c96442 50%, var(--border)); color: #c96442; }
+  .ask { position: fixed; top: 0; right: 0; bottom: 0; width: min(520px, 100vw); z-index: 40;
+         background: var(--surface); border-left: 1px solid var(--border); box-shadow: -8px 0 24px rgba(0,0,0,.12);
+         display: flex; flex-direction: column; transform: translateX(105%); transition: transform .18s ease; }
+  .ask.open { transform: none; }
+  .ask-h { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  .ask-h b { font-size: 14px; }
+  .ask-h .sp { flex: 1; }
+  .ask-h .cost { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .ask-log { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .ask-empty { color: var(--muted); font-size: 13px; }
+  .ask-sugg { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+  .ask-sugg button { text-align: left; font-size: 12px; padding: 6px 10px; }
+  .msg-u { align-self: flex-end; max-width: 85%; background: var(--series); color: #fff; border-radius: 12px 12px 2px 12px;
+           padding: 7px 11px; white-space: pre-wrap; word-break: break-word; }
+  .msg-a { line-height: 1.55; word-break: break-word; }
+  .msg-a p { margin: 0 0 6px; }
+  .msg-a ul, .msg-a ol { margin: 2px 0 6px; padding-left: 20px; }
+  .msg-a h3, .msg-a h4 { font-size: 13px; margin: 8px 0 4px; }
+  .msg-a code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--plane);
+                border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
+  .msg-a pre { background: var(--plane); border: 1px solid var(--border); border-radius: 6px; padding: 8px;
+               overflow-x: auto; font-size: 11px; white-space: pre; }
+  .msg-a pre code { border: 0; padding: 0; background: none; }
+  .msg-a table { border-collapse: collapse; font-size: 12px; margin: 4px 0 8px; }
+  .msg-a th, .msg-a td { border: 1px solid var(--grid); padding: 3px 7px; text-align: left; }
+  .msg-t { font-size: 11px; color: var(--muted); }
+  .msg-t summary { cursor: pointer; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap;
+                   overflow: hidden; text-overflow: ellipsis; list-style: none; }
+  .msg-t summary::before { content: "▸ "; }
+  .msg-t[open] summary::before { content: "▾ "; }
+  .msg-t pre { font-size: 11px; max-height: 260px; overflow: auto; background: var(--plane); border: 1px solid var(--border);
+               border-radius: 6px; padding: 6px 8px; margin: 4px 0 0; white-space: pre; color: var(--ink-2); }
+  .msg-e { color: var(--critical); font-size: 12px; }
+  .ask-busy { color: var(--muted); font-size: 12px; }
+  .ask-busy::after { content: "…"; animation: blink 1s steps(3) infinite; }
+  @keyframes blink { 50% { opacity: .2; } }
+  .ask-in { border-top: 1px solid var(--border); padding: 10px; display: flex; gap: 8px; align-items: flex-end; }
+  .ask-in textarea { flex: 1; resize: none; font: inherit; font-size: 13px; padding: 7px 9px; border-radius: 8px;
+                     border: 1px solid var(--border); background: var(--plane); color: var(--ink); min-height: 38px; max-height: 160px; }
+  .lane .job.end { color: var(--muted); font-size: 10.5px; margin-top: -3px; font-variant-numeric: tabular-nums; }
+  .lane-f.ram .req { color: var(--muted); font-weight: 400; }
+  .lane .job.end.soon { color: var(--good); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -230,8 +274,9 @@
     <span class="stamp" id="stamp">연결 중…</span>
     <button id="refresh">새로고침</button>
     <button id="alloc-btn" class="primary">+ GPU 신청</button>
+    <button id="ask-btn" class="ask-btn" title="현재 현황을 보고 Claude가 답합니다 (읽기 전용 Slurm 명령 실행 가능)">✦ Claude에게 묻기</button>
     <label class="toggle" title="내 잡에 GPU가 할당·반납되면 macOS 알림">
-      <input type="checkbox" id="notify"> GPU 할당 변경 시 알림
+      <input type="checkbox" id="notify"> GPU 할당 변경·유휴 시 알림
     </label>
   </div>
   <div class="taskbar" id="taskbar"></div>
@@ -239,6 +284,13 @@
   <div class="tiles" id="tiles"></div>
   <div id="body"></div>
   <div class="modal-bg" id="modal-bg"><div class="modal" id="modal"></div></div>
+  <aside class="ask" id="ask" aria-label="Claude에게 묻기">
+    <div class="ask-h"><b>✦ Claude에게 묻기</b><span class="cost" id="ask-cost"></span><span class="sp"></span>
+      <button id="ask-new" title="대화 새로 시작">새 대화</button><button id="ask-close" title="닫기 (Esc)">✕</button></div>
+    <div class="ask-log" id="ask-log"></div>
+    <div class="ask-in"><textarea id="ask-q" rows="1" placeholder="예: 왜 내 A6000 잡이 안 잡혀?  (Enter 전송 · Shift+Enter 줄바꿈)"></textarea>
+      <button id="ask-send" class="primary">보내기</button></div>
+  </aside>
 
 <script>
 const $ = (s) => document.querySelector(s);
@@ -296,7 +348,8 @@ const tierHead = (gb, models, extra = "") =>
 // Status is never color-alone: every pill carries an icon and a word.
 function status(gpu) {
   const n = (gpu.procs || []).length;
-  if (!n) return { cls: "off", icon: "●", text: "IDLE" };
+  // server-side verdict: nothing substantial on it (e.g. only an MPS daemon left)
+  if (gpu.idle ?? !n) return { cls: "off", icon: "●", text: "IDLE" };
   if (gpu.util == null) return { cls: "low", icon: "◐", text: "util N/A" };
   if (gpu.util < 20) return { cls: "low", icon: "◐", text: "LOW " + gpu.util + "%" };
   return { cls: "on", icon: "●", text: "ACTIVE" };
@@ -346,11 +399,15 @@ function slurmSecs(t) {
   return (+(m[1] || 0)) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2];
 }
 // QOS + time-left chips: red under 3h, amber under 12h
+// requested RAM (--mem, per node). Both clusters are CR_CORE: recorded, not enforced.
+const memMB = (s) => { const m = /^(\d+(?:\.\d+)?)([KMGT]?)$/.exec(s || ""); return m ? +m[1] * { K: 1 / 1024, "": 1, M: 1, G: 1024, T: 1048576 }[m[2]] : null; };
+const memChip = (req) => req ? `<span class="chip" title="신청한 RAM (--mem, 노드당). CR_CORE라 Slurm이 강제하지는 않음">RAM ${esc(req)}</span>` : "";
+
 function jobChips(job) {
   const left = slurmSecs(job.time_left);
   const col = left == null ? "" : left < 3 * 3600 ? "color:var(--critical);border-color:var(--critical)"
     : left < 12 * 3600 ? "color:var(--serious);border-color:var(--serious)" : "";
-  return (job.qos ? `<span class="chip" title="QOS">${esc(job.qos)}</span>` : "") +
+  return (job.qos ? `<span class="chip" title="QOS">${esc(job.qos)}</span>` : "") + memChip(job.mem_req) +
     (job.time_left ? `<span class="chip" style="${col}" title="경과 ${esc(job.elapsed)} / 한도 ${esc(job.time_limit)}">${
       left == null ? (job.time_left === "UNLIMITED" ? "시간 무제한" : esc(job.time_left)) : "남은 " + hms(left)}</span>` : `<span class="chip">${esc(job.elapsed)}</span>`);
 }
@@ -387,12 +444,12 @@ function queueView(queue, me) {
     const mine = q.user === me;
     return `<tr class="${mine ? "me" : ""}" data-k="q|${esc(q.jobid)}">
       <td>${i + 1}</td><td>${esc(q.jobid)}</td><td class="u">${esc(q.user)}${mine ? " (나)" : ""}</td>
-      <td class="nm" title="${esc(q.name)}">${esc(q.name)}</td><td>${esc(gpu || "—")}</td><td>${esc(q.cpus)}</td>
+      <td class="nm" title="${esc(q.name)}">${esc(q.name)}</td><td>${esc(gpu || "—")}</td><td>${esc(q.cpus)}</td><td>${esc(q.mem_req || "—")}</td>
       <td>${esc(q.time_limit)}</td><td>${waited}</td><td>${start}</td><td class="r">${esc(q.reason)}</td></tr>`;
   }).join("");
   const users = [...new Set(queue.map(q => q.user))];
   return `<div class="sub-h">대기열 (모든 사용자) <span class="note">— ${queue.length}개 잡 · ${users.length}명 · 우선순위 순 (위가 먼저)</span></div>
-    <div style="overflow-x:auto"><table class="qt"><thead><tr><th>#</th><th>잡</th><th>사용자</th><th>이름</th><th>GPU</th><th>CPU</th>
+    <div style="overflow-x:auto"><table class="qt"><thead><tr><th>#</th><th>잡</th><th>사용자</th><th>이름</th><th>GPU</th><th>CPU</th><th title="신청한 RAM (--mem, 노드당)">RAM</th>
       <th>시간 한도</th><th>대기</th><th>예상 시작</th><th>사유</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
@@ -423,7 +480,7 @@ function gpuCard(cl, job, gpu) {
     const pk = `${key}|${p.pid}`;
     return `
     <div class="proc ${expanded.has(pk) ? "expanded" : ""}" data-k="${esc(pk)}" onclick="toggleProc(this)">
-      <span class="meta">${esc(p.user)} · pid ${p.pid ?? "N/A"} · ${hms(p.etimes)} · GPU ${(p.gpu_mem / 1024).toFixed(1)}GB · CPU ${p.pcpu}%</span>
+      <span class="meta">${esc(p.user)} · pid ${p.pid ?? "N/A"} · ${hms(p.etimes)} · GPU ${(p.gpu_mem / 1024).toFixed(1)}GB · RAM ${ramTxt(p.ram_mb ?? p.rss_mb ?? 0)} · CPU ${p.pcpu}%</span>
       <code>${esc(p.cmd)}</code>
     </div>`; }).join("");
 
@@ -456,31 +513,60 @@ function gpuCard(cl, job, gpu) {
       <span class="v">${(gpu.mem_used / 1024).toFixed(1)} / ${(gpu.mem_total / 1024).toFixed(0)} GB</span></div>
     ${summaryBlock(gpu)}
     ${sparkline(gpu.spark)}
-    ${procs ? `<div class="procs">${procs}</div>` : idleBlock}
+    ${procs ? `<div class="procs">${procs}</div>` : ""}${(gpu.idle ?? !procs) ? idleBlock : ""}
     <div style="display:flex;justify-content:flex-end;margin-top:6px">${relBtn(cl, job)}</div>
   </div>`;
 }
 
 // Host load strip: 1/5/15-min load vs core count, free RAM, and D-state procs
 // (a growing D pile on these nodes means the NFS /home client is wedged).
-function sysChips(sys) {
+const ramTxt = (mb) => mb >= 10240 ? Math.round(mb / 1024) + "G" : (mb / 1024).toFixed(1) + "G";
+const laneWho = (g) => g.mine ? "나" : g.slurm ? g.slurm.user : [...new Set((g.procs || []).map(p => p.user))].join(",") || "?";
+
+function sysChips(sys, gpus) {
   if (!sys) return "";
+  // who holds the host RAM, per GPU (process RSS incl. children; shared pages count per process)
+  const top = (gpus || []).filter(g => g.ram_mb >= 1024).sort((a, b) => b.ram_mb - a.ram_mb).slice(0, 8)
+    .map(g => `GPU ${g.idx} ${laneWho(g)} ${ramTxt(g.ram_mb)}`).join("\n");
   const [l1, l5, l15] = sys.load, pct = Math.round(l1 / sys.ncpu * 100);
   const lc = pct >= 100 ? "crit" : pct >= 70 ? "warn" : "";
   const memPct = Math.round((1 - sys.mem_avail_gb / sys.mem_total_gb) * 100);
   const mc = memPct >= 95 ? "crit" : memPct >= 85 ? "warn" : "";
   const up = sys.uptime_s >= 86400 ? `${Math.floor(sys.uptime_s / 86400)}일` : `${Math.floor(sys.uptime_s / 3600)}시간`;
   return `<span class="chip sys ${lc}" title="load average 1/5/15분 · 코어 ${sys.ncpu}개 대비 ${pct}%">부하 ${l1.toFixed(1)} / ${l5.toFixed(1)} / ${l15.toFixed(1)} <span class="dim">(${pct}%)</span></span>
-        <span class="chip sys ${mc}" title="사용 중 메모리 (MemTotal − MemAvailable)">RAM ${Math.round(sys.mem_total_gb - sys.mem_avail_gb)}/${Math.round(sys.mem_total_gb)}G</span>
+        <span class="chip sys ${mc}" title="${esc("사용 중 메모리 (MemTotal − MemAvailable)" + (top ? "\nGPU별 RAM:\n" + top : ""))}">RAM ${Math.round(sys.mem_total_gb - sys.mem_avail_gb)}/${Math.round(sys.mem_total_gb)}G</span>
         ${sys.dstate > 0 ? `<span class="chip sys ${sys.dstate >= 20 ? "crit" : "warn"}" title="D-state(I/O 대기로 멈춘) 프로세스 수 — 계속 늘면 NFS /home 멈춤 의심">D ${sys.dstate}</span>` : ""}
         <span class="chip sys" title="uptime">up ${up}</span>`;
+}
+
+const ramShare = (g, nd) => g.ram_mb != null && nd.sys && nd.sys.mem_total_gb
+  ? Math.round(g.ram_mb / 1024 / nd.sys.mem_total_gb * 100) : null;
+
+// "~11/12(수) 14:30 · 2일 3시간 남음" from a Slurm EndTime (cluster local time = KST)
+function endLabel(sl) {
+  if (!sl.end || !/^\d{4}-/.test(sl.end)) return sl.limit === "UNLIMITED" ? { text: "종료 기한 없음" } : "";
+  const t = new Date(sl.end), left = (t - Date.now()) / 1000;
+  if (isNaN(left)) return "";
+  const wd = "일월화수목금토"[t.getDay()];
+  const at = `${t.getMonth() + 1}/${t.getDate()}(${wd}) ${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
+  const rem = left <= 0 ? "곧 종료" : left >= 86400 ? `${Math.floor(left / 86400)}일 ${Math.floor(left % 86400 / 3600)}시간 남음`
+            : left >= 3600 ? `${Math.floor(left / 3600)}시간 ${Math.floor(left % 3600 / 60)}분 남음` : `${Math.max(1, Math.floor(left / 60))}분 남음`;
+  const hhmm = `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
+  const remShort = left <= 0 ? "곧" : left >= 86400 ? `${Math.floor(left / 86400)}일${Math.floor(left % 86400 / 3600)}시간`
+                 : left >= 3600 ? `${Math.floor(left / 3600)}시간${Math.floor(left % 3600 / 60)}분` : `${Math.max(1, Math.floor(left / 60))}분`;
+  return { text: `~${at} · ${rem}`, short: `~${t.getMonth() + 1}/${t.getDate()} ${hhmm} · ${remShort}`, soon: left < 6 * 3600 };
 }
 
 function utilCls(u) { return u == null ? "" : u < 5 ? "crit" : u < 20 ? "warn" : ""; }
 
 // Whole-node lanes. With whole=true (PrivateData=none clusters) every GPU node is
 // probed and each GPU carries the Slurm job holding it.
-function nodeCard(nd, whole, mySums) {
+function nodeCard(nd, whole, mySums, occ) {
+  // Yonsei (PrivateData=jobs): other users' Slurm holds are invisible per GPU, so a
+  // GPU with no process may still be allocated to someone. Use the node's Slurm
+  // allocation count to tell "really free" from "held by someone, idle".
+  const unseen = nd.gpus.filter(g => !g.mine && !g.slurm && !(g.procs || []).length).length;
+  const slurmFree = !whole && occ ? occ.gpu_total - occ.gpu_alloc : null;
   const lanes = nd.gpus.map(g => {
     const util = g.util ?? 0;
     const users = [...new Set((g.procs || []).map(p => p.user))];
@@ -489,22 +575,36 @@ function nodeCard(nd, whole, mySums) {
     if (g.mine && users.length) { who = "나" + (users.length > 1 ? ` +${users.length - 1}` : ""); cls = "me"; }
     else if (g.mine) { who = "나 (유휴)"; cls = "me"; }
     else if (sl) { who = sl.user + (users.length ? "" : " (유휴)"); cls = ""; }
+    else if (!users.length && slurmFree === 0) { who = "남이 할당 (유휴)"; cls = ""; }
+    else if (!users.length && slurmFree != null && slurmFree < unseen) { who = "여유?"; cls = "free"; }
     else if (!users.length) { who = "여유"; cls = "free"; }
     else { who = users.join(", ") + (whole ? " (Slurm 밖)" : ""); cls = ""; }
     const sm = g.mine && mySums[`${nd.node}:${g.idx}`];
-    const jobLine = sl ? `<div class="job" title="${esc(`${sl.jobid} ${sl.name} · ${sl.elapsed}${sm ? "\n" + sm : ""}`)}">${esc(sm || `${sl.jobid} · ${sl.name}`)}</div>`
-      : whole ? `<div class="job">&nbsp;</div>` : "";
+    const endTxt = sl ? endLabel(sl) : "";
+    const req = (sl && sl.mem_req) || (g.mine && mySums[`req:${nd.node}:${g.idx}`]) || "";
+    const used = g.ram_mb != null && (g.procs || []).length;
+    const over = used && req && memMB(req) && g.ram_mb > memMB(req);
+    const ramTip = "이 GPU의 프로세스(자식 포함)가 쓰는 호스트 RAM" + (ramShare(g, nd) != null ? ` — 노드 RAM의 ${ramShare(g, nd)}%` : "") +
+      (req ? `\n잡이 신청한 RAM: ${req} (--mem, 노드당 — 잡이 GPU 여러 장이면 합쳐서 비교)${over ? "\n⚠ 신청량 초과 (CR_CORE라 Slurm이 막지 않음)" : ""}` : sl ? "\n잡의 RAM 신청 없음 (--mem 미지정)" : "");
+    const jobLine = sl ? `<div class="job" title="${esc(`${sl.jobid} ${sl.name} · 경과 ${sl.elapsed}${sl.limit ? " / 한도 " + sl.limit : ""}${sl.end ? "\n종료 예정 " + sl.end : ""}${sm ? "\n" + sm : ""}`)}">${esc(sm || `${sl.jobid} · ${sl.name}`)}</div>
+        <div class="job end ${endTxt.soon ? "soon" : ""}" title="${endTxt ? esc(endTxt.text + " (시간 한도 기준, 먼저 끝날 수 있음)") : ""}">${endTxt ? esc(endTxt.short || endTxt.text) : "&nbsp;"}</div>`
+      : whole ? `<div class="job">&nbsp;</div><div class="job end">&nbsp;</div>` : "";
     return `
       <div class="lane ${g.mine ? "mine" : ""} ${sl ? "held" : ""}">
         <div class="lane-h"><span class="gi">GPU ${g.idx}</span>
           <span class="who ${cls}" title="${esc(who)}">${esc(who)}</span></div>
         ${jobLine}
         <div class="minibar"><i class="${utilCls(util)}" style="width:${util}%"></i></div>
-        <div class="lane-f"><span>util ${util}%</span><span>${(g.mem_used / 1024).toFixed(0)}/${(g.mem_total / 1024).toFixed(0)}G</span></div>
+        <div class="lane-f"><span>util ${util}%</span><span title="GPU 메모리">${(g.mem_used / 1024).toFixed(0)}/${(g.mem_total / 1024).toFixed(0)}G</span></div>
+        <div class="lane-f ram" title="${esc(ramTip)}"><span>RAM</span><span style="${ramShare(g, nd) >= 25 || over ? "color:var(--critical);font-weight:600" : ramShare(g, nd) >= 12 ? "color:var(--serious);font-weight:600" : ""}">${used ? ramTxt(g.ram_mb) : "—"}${req ? `<span class="req"> / ${esc(req)}</span>` : ""}</span></div>
       </div>`;
   }).join("");
   const free = whole ? nd.gpus.filter(g => !g.slurm && !(g.procs || []).length).length
-                     : nd.gpus.filter(g => !(g.procs || []).length).length;
+                     : slurmFree != null ? slurmFree : nd.gpus.filter(g => !(g.procs || []).length).length;
+  // soonest Slurm end among GPUs held by someone else -> "next free slot" hint
+  const nextEnd = whole ? nd.gpus.filter(g => g.slurm && !g.mine && /^\d{4}-/.test(g.slurm.end || ""))
+    .sort((a, b) => new Date(a.slurm.end) - new Date(b.slurm.end))[0] : null;
+  const nextTxt = nextEnd ? `<span class="chip" title="${esc(`${nextEnd.slurm.user} ${nextEnd.slurm.jobid} (${nextEnd.slurm.name}) 시간 한도 기준 — 먼저 끝나면 더 일찍 빔`)}">다음 빈자리 GPU ${nextEnd.idx} ${esc(endLabel(nextEnd.slurm).text || "")}</span>` : "";
   const otherTxt = nd.others && nd.others.length
     ? `${whole ? "사용자" : "함께 쓰는 사람"}: ${nd.others.map(esc).join(", ")}`
     : (nd.my_idx || []).length ? "이 노드는 지금 나 혼자 씁니다" : "";
@@ -513,21 +613,23 @@ function nodeCard(nd, whole, mySums) {
       <div class="node-top"><span class="nm">${esc(nd.node)}</span>
         <span class="chip">${esc(shortGpu(nd.gpus[0] && nd.gpus[0].name || ""))}</span>
         <span class="chip">GPU ${nd.gpus.length}장</span>
-        <span class="chip">${whole ? "미할당" : "여유"} ${free}</span>
-        ${sysChips(nd.sys)}
+        <span class="chip" title="${whole ? "" : slurmFree != null ? "Slurm 기준 미할당 GPU 수 (scontrol show node)" : "프로세스 없는 GPU 수 — 남의 Slurm 할당은 안 보임"}">${whole ? "미할당" : "여유"} ${free}</span>
+        ${free === 0 ? nextTxt : ""}
+        ${sysChips(nd.sys, nd.gpus)}
         <span class="where" style="margin-left:auto">${otherTxt}</span></div>
       <div class="lanes">${lanes}</div>
     </div>`;
 }
 
-function nodesView(nodes, whole, mySums) {
+function nodesView(nodes, whole, mySums, cluster) {
+  const occ = Object.fromEntries((cluster || []).map(c => [c.node, c]));
   if (!nodes || !nodes.length) return "";
   const head = whole
     ? `<div class="sub-h">노드별 GPU 할당·사용 현황 <span class="note">— Slurm 할당(누가/어떤 잡) + nvidia-smi 실사용률, 파란 테두리 = 내 GPU</span></div>`
     : `<div class="sub-h">같은 노드를 함께 쓰는 사람들 <span class="note">— 내 잡이 있는 노드는 노드 전체(다른 사용자 포함)가 보입니다</span></div>`;
   return head + byTier(nodes, nd => nd.gpus[0] && nd.gpus[0].mem_total ? vramOfMiB(nd.gpus[0].mem_total) : null)
     .map(([gb, nds]) => tierHead(gb, nds.map(nd => shortGpu(nd.gpus[0] && nd.gpus[0].name || ""))) +
-      nds.map(nd => nodeCard(nd, whole, mySums)).join("")).join("");
+      nds.map(nd => nodeCard(nd, whole, mySums, occ[nd.node])).join("")).join("");
 }
 
 // Cluster-wide occupancy. Slurm only tells us counts here (PrivateData=jobs hides
@@ -573,7 +675,7 @@ function accentOf(name) {
 }
 
 function tilesHtml(running, pending, gpus) {
-  const idle = gpus.filter(({ g }) => !(g.procs || []).length);
+  const idle = gpus.filter(({ g }) => g.idle ?? !(g.procs || []).length);
   const active = gpus.length - idle.length;
   const avg = gpus.length ? Math.round(gpus.reduce((a, { g }) => a + (g.util || 0), 0) / gpus.length) : 0;
   // Wasted GPU-hours: idle_for is null until the GPU was seen busy once, so
@@ -640,7 +742,7 @@ function clusterPanel(c) {
     html += `<div class="sub-h">대기 중 <span class="note">— ${pending.length}개 · 오래 기다린 순</span></div><div class="grid">` + pending.map(j => `
       <div class="card" data-k="pend|${esc(c.name)}|${esc(j.jobid)}"><div class="card-top">
         <span class="jobid" title="${esc(j.name)}">${esc(j.jobid)}</span><span class="chip" title="${esc(j.partition)}">${esc(j.partition)}</span>
-        <span class="chip">${esc(j.tres)}</span>${j.qos ? `<span class="chip">${esc(j.qos)}</span>` : ""}${j.time_limit ? `<span class="chip">한도 ${esc(j.time_limit)}</span>` : ""}<span class="pill low">○ ${esc(j.state)}</span>
+        <span class="chip">${esc(j.tres)}</span>${memChip(j.mem_req)}${j.qos ? `<span class="chip">${esc(j.qos)}</span>` : ""}${j.time_limit ? `<span class="chip">한도 ${esc(j.time_limit)}</span>` : ""}<span class="pill low">○ ${esc(j.state)}</span>
       </div><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span class="err" style="color:var(--ink-2)">${esc(j.reason)}</span>
         ${waitOf(j) != null ? `<span class="where" title="제출 ${esc(j.submit)}">⏱ <b style="color:var(--ink)">${fmtWait(waitOf(j))}</b> 대기</span>` : ""}
         ${j.priority ? `<span class="where" title="sprio 우선순위 점수">점수 ${esc(j.priority)}</span>` : ""}
@@ -654,9 +756,10 @@ function clusterPanel(c) {
   snap.jobs.forEach(j => (j.gpus || []).forEach(g => {
     const sm = g.sum_fp && window.__summaries[g.sum_fp];
     if (sm && sm.summary) mySums[`${g.node}:${g.idx}`] = sm.summary;
+    if (j.mem_req) mySums[`req:${g.node}:${g.idx}`] = j.mem_req;
   }));
   if (whole) html += fairshareView(snap.fairshare, snap.user) + queueView(snap.queue, snap.user);
-  html += nodesView(snap.shared_nodes, whole, mySums);
+  html += nodesView(snap.shared_nodes, whole, mySums, snap.cluster);
   if (!whole) html += occupancyView(snap.cluster, myByNode);
   return `<div class="panel" data-k="panel|${esc(c.name)}" style="--accent:${accent}">${html}</div>`;
 }
@@ -1092,11 +1195,103 @@ $("#notify").onchange = async (e) => {
   const on = e.target.checked;
   if (on && !IN_APP && "Notification" in window && Notification.permission !== "granted") {
     const p = await Notification.requestPermission();
-    if (p === "granted") new Notification("GPU 할당 알림 켜짐", { body: "잡에 GPU가 할당되거나 반납되면 알려드립니다." });
+    if (p === "granted") new Notification("GPU 할당 알림 켜짐", { body: "잡에 GPU가 할당·반납되거나, 잡은 GPU가 놀고 있으면 알려드립니다." });
   }
   await fetch(`/api/notify?on=${on ? 1 : 0}`);
   e.target.blur();
 };
+
+// ---- Ask Claude ---------------------------------------------------------------
+// The server runs headless `claude -p` with the current snapshot as context; it
+// may run read-only Slurm commands through ask_tool.py. Follow-ups resume the
+// same Claude session. We poll /api/ask/poll for streamed events.
+const ask = { id: null, n: 0, events: [], status: "idle", timer: null };
+const ASK_SUGG = ["왜 내 대기 중인 잡들이 안 잡혀?", "지금 할당받고도 놀고 있는 내 GPU는?",
+                  "지금 바로 잡힐 만한 GPU는 어디야?", "내 fair-share/우선순위는 다른 사람과 비교해서 어때?"];
+function mdLite(src) {
+  const out = []; const lines = String(src).split("\n"); let i = 0;
+  const inline = (t) => esc(t).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+  while (i < lines.length) {
+    const l = lines[i];
+    if (l.startsWith("```")) { const buf = []; i++; while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]); i++;
+      out.push(`<pre><code>${esc(buf.join("\n"))}</code></pre>`); continue; }
+    if (/^\s*\|.*\|\s*$/.test(l)) { const rows = []; while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(lines[i++]);
+      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+      const body = rows.filter(r => !/^\s*\|[\s:|-]+\|\s*$/.test(r));
+      out.push("<table>" + body.map((r, k) => "<tr>" + cells(r).map(c => k === 0 ? `<th>${inline(c)}</th>` : `<td>${inline(c)}</td>`).join("") + "</tr>").join("") + "</table>");
+      continue; }
+    if (/^\s*([-*]|\d+\.)\s+/.test(l)) { const ord = /^\s*\d+\./.test(l); const items = [];
+      while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*]|\d+\.)\s+/, ""));
+      out.push(`<${ord ? "ol" : "ul"}>${items.map(t => `<li>${inline(t)}</li>`).join("")}</${ord ? "ol" : "ul"}>`); continue; }
+    const h = l.match(/^(#{1,4})\s+(.*)/);
+    if (h) { out.push(`<h4>${inline(h[2])}</h4>`); i++; continue; }
+    if (l.trim()) out.push(`<p>${inline(l)}</p>`);
+    i++;
+  }
+  return out.join("");
+}
+function askRender() {
+  const log = $("#ask-log");
+  const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  let html = "";
+  if (!ask.events.length) {
+    html = `<div class="ask-empty">대시보드가 방금 모은 현황을 보고 답합니다. 필요하면 클러스터에서 squeue·scontrol show·sprio·sshare 같은
+      <b>읽기 전용</b> 명령을 직접 실행해 확인합니다(잡 취소·신청 같은 변경은 못 함).
+      <div class="ask-sugg">${ASK_SUGG.map(q => `<button data-q="${esc(q)}">${esc(q)}</button>`).join("")}</div></div>`;
+  }
+  ask.events.forEach((e, k) => {
+    if (e.kind === "user") html += `<div class="msg-u" data-k="e${k}">${esc(e.text)}</div>`;
+    else if (e.kind === "text") html += `<div class="msg-a" data-k="e${k}">${mdLite(e.text)}</div>`;
+    else if (e.kind === "tool") {
+      const res = ask.events[k + 1] && ask.events[k + 1].kind === "result" ? ask.events[k + 1].text : null;
+      html += `<details class="msg-t" data-k="e${k}"><summary>${esc(e.text)}</summary>${res != null ? `<pre>${esc(res)}</pre>` : `<pre>실행 중…</pre>`}</details>`;
+    } else if (e.kind === "error") html += `<div class="msg-e" data-k="e${k}">⚠ ${esc(e.text)}</div>`;
+  });
+  if (ask.status === "running") html += `<div class="ask-busy" data-k="busy">생각하는 중</div>`;
+  morphInto(log, html);
+  log.querySelectorAll(".ask-sugg button").forEach(b => b.onclick = () => askSend(b.dataset.q));
+  if (stick) log.scrollTop = log.scrollHeight;
+  $("#ask-send").textContent = ask.status === "running" ? "중지" : "보내기";
+}
+async function askPoll() {
+  clearTimeout(ask.timer);
+  if (!ask.id) return;
+  try {
+    const r = await (await fetch(`/api/ask/poll?id=${encodeURIComponent(ask.id)}&since=${ask.n}`)).json();
+    if (r.error) { ask.events.push({ kind: "error", text: "서버가 재시작되어 대화가 사라졌습니다. 새 대화를 시작하세요." }); ask.id = null; ask.status = "idle"; askRender(); return; }
+    ask.events.push(...r.events); ask.n = r.n; ask.status = r.status;
+    $("#ask-cost").textContent = r.cost ? `$${r.cost.toFixed(3)}` : "";
+    askRender();
+    if (r.status === "running") ask.timer = setTimeout(askPoll, 700);
+  } catch (e) { ask.timer = setTimeout(askPoll, 2000); }
+}
+async function askSend(q) {
+  q = (q ?? $("#ask-q").value).trim();
+  if (!q || ask.status === "running") return;
+  $("#ask-q").value = ""; askGrow();
+  ask.status = "running"; askRender();
+  const r = await relPost("/api/ask", { question: q, id: ask.id });
+  if (!r.ok) { ask.status = "idle"; ask.events.push({ kind: "error", text: r.error || "실패" }); askRender(); return; }
+  ask.id = r.id;
+  askPoll();
+}
+function askGrow() { const t = $("#ask-q"); t.style.height = "auto"; t.style.height = Math.min(160, t.scrollHeight) + "px"; }
+function askOpen(on) {
+  $("#ask").classList.toggle("open", on);
+  try { localStorage.setItem("gpumon-ask-open", on ? "1" : ""); } catch (e) {}
+  if (on) { askRender(); setTimeout(() => $("#ask-q").focus(), 200); }
+}
+$("#ask-btn").onclick = () => askOpen(!$("#ask").classList.contains("open"));
+$("#ask-close").onclick = () => askOpen(false);
+$("#ask-new").onclick = () => { if (ask.status === "running") return; Object.assign(ask, { id: null, n: 0, events: [] }); $("#ask-cost").textContent = ""; askRender(); };
+$("#ask-send").onclick = () => ask.status === "running" ? relPost("/api/ask/stop", { id: ask.id }) : askSend();
+$("#ask-q").addEventListener("input", askGrow);
+$("#ask-q").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); askSend(); }
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("#ask").classList.contains("open") && !rel.open) askOpen(false); });
+try { if (localStorage.getItem("gpumon-ask-open")) askOpen(true); } catch (e) {}
+if (location.hash === "#ask") askOpen(true);
 
 async function tick() {
   try {

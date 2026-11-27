@@ -125,6 +125,20 @@ Windows OpenSSH는 ControlMaster(연결 재사용)를 지원하지 않아 폴링
 Notification)으로 뜹니다. GPU별 run 요약은 `claude` CLI가 PATH에 있을 때만 동작합니다.
 바탕화면 바로가기를 원하면 `run.cmd` 의 바로가기를 만들면 됩니다.
 
+## 알림
+
+헤더의 알림 체크박스를 켜면 (1) 잡에 GPU가 할당·반납될 때, (2) 돌던 run이 끝나 GPU가
+비었을 때, (3) 잡고 있는 GPU가 30분째 놀고 있을 때 알림이 옵니다. util 5% 미만이고
+남은 프로세스(MPS 데몬 제외)의 GPU 메모리 합이 300MiB 미만이면 "놀고 있음"으로 봅니다
+(`nvidia-cuda-mps-server`만 남은 GPU 포함). `config.json`의 `idle_alert_min`(0이면 끔),
+`idle_mem_mb`로 조정합니다.
+
+노드 뷰의 각 GPU에는 그 GPU 프로세스(자식 포함)가 쓰는 호스트 RAM이 표시되고, 노드의
+RAM 여유가 5% 아래로 떨어지면 RAM을 많이 쓰는 GPU와 함께 알림이 옵니다
+(`ram_alert_pct`, 0이면 끔). 잡이 `--mem`으로 신청한 RAM도 "사용 / 신청"으로 함께
+보이고(내 잡 카드·대기열에도 표시), 사용량이 신청량을 넘으면 빨간색입니다. `CR_CORE`
+클러스터에서는 Slurm이 메모리를 강제하지 않으므로 신청량은 참고값입니다.
+
 ## macOS 앱 빌드 (선택, macOS 전용)
 
 Xcode Command Line Tools와 Chrome(아이콘 렌더링용)이 필요합니다.

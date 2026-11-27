@@ -54,6 +54,21 @@ echo @@CWD@@
 for p in $(echo "$pids" | tr ',' ' '); do
   echo "$p|$(readlink /proc/$p/cwd 2>/dev/null)|$(readlink /proc/$p/fd/1 2>/dev/null)"
 done
+echo @@MEM@@
+# Host RAM per GPU process: RSS of the process plus everything it spawned
+# (dataloader workers etc.), not descending into another GPU process's subtree.
+# ps shows every user's RSS, so this works for other people's runs too.
+ps -eo pid=,ppid=,rss= | awk -v roots="$pids" '
+{ rss[$1] = $3; par[$1] = $2 }
+END {
+  n = split(roots, r, ","); for (i = 1; i <= n; i++) isroot[r[i]] = 1
+  for (p in rss) {
+    q = p; hops = 0
+    while ((q in par) && !(q in isroot) && hops < 64) { q = par[q]; hops++ }
+    if (q in isroot) tot[q] += rss[p]
+  }
+  for (i = 1; i <= n; i++) print r[i], tot[r[i]] + 0
+}'
 echo @@SYS@@
 # load average, cpu count, memory, and D-state count (a pile of D procs = hung NFS)
 echo "load $(cut -d' ' -f1-3 /proc/loadavg)"
@@ -276,10 +291,26 @@ def alloc(spec):
             "log": text.strip().splitlines()[-6:], "logfile": log}
 
 
+def mem_req(v, ncpus=None, per_cpu=False):
+    """Slurm's requested memory as a per-node string ("64G"), "" if none.
+    squeue %m / MinMemoryNode give it per node; MinMemoryCPU is per CPU.
+    Both clusters are CR_CORE, so this is what was asked for, not enforced."""
+    m = re.match(r"^(\d+(?:\.\d+)?)([KMGT]?)", (v or "").strip())
+    if not m or float(m.group(1)) == 0:
+        return ""
+    mb = float(m.group(1)) * {"K": 1 / 1024, "": 1, "M": 1, "G": 1024, "T": 1024 ** 2}[m.group(2)]
+    if per_cpu:
+        try:
+            mb *= int(ncpus)
+        except (TypeError, ValueError):
+            return ""
+    return "%dG" % round(mb / 1024) if mb >= 1024 else "%dM" % round(mb)
+
+
 def pending_queue():
     """Everyone's pending jobs, in scheduling-priority order. Only meaningful
     with PrivateData=none (RLLab); elsewhere squeue shows just our own."""
-    fmt = "%i|%u|%j|%P|%b|%C|%V|%R|%q|%l|%Q|%S"
+    fmt = "%i|%u|%j|%P|%b|%C|%V|%R|%q|%l|%Q|%S|%m"
     try:
         raw = run(["squeue", "-h", "-t", "PD", "--sort=-p,i", "-o", fmt], timeout=15)
     except Exception:  # noqa: BLE001
@@ -293,7 +324,8 @@ def pending_queue():
                     "partition": f[3].strip(), "tres": f[4].strip(), "cpus": f[5].strip(),
                     "submit": f[6].strip(), "reason": f[7].strip(), "qos": f[8].strip(),
                     "time_limit": f[9].strip(), "priority": f[10].strip(),
-                    "start": f[11].strip()})  # Slurm's expected start (N/A if unknown)
+                    "start": f[11].strip(),  # Slurm's expected start (N/A if unknown)
+                    "mem_req": mem_req(f[12]) if len(f) > 12 else ""})
     return out
 
 
@@ -331,7 +363,7 @@ def fairshare():
 
 
 def squeue_jobs():
-    fmt = "%i|%P|%j|%T|%M|%N|%b|%C|%R|%q|%L|%l|%V|%Q|%S"
+    fmt = "%i|%P|%j|%T|%M|%N|%b|%C|%R|%q|%L|%l|%V|%Q|%S|%m"
     raw = run(["squeue", "-h", "-u", USER, "-o", fmt])
     jobs = []
     for line in raw.strip().splitlines():
@@ -348,6 +380,7 @@ def squeue_jobs():
             "submit": f[12].strip() if len(f) > 12 else "",    # submit time (ISO, local)
             "priority": f[13].strip() if len(f) > 13 else "",
             "start": f[14].strip() if len(f) > 14 else "",     # Slurm's expected start / N/A
+            "mem_req": mem_req(f[15]) if len(f) > 15 else "",  # requested RAM per node
             "alloc": [],  # [{node, gpu_idx:[...], cpu_ids}]
         })
     return jobs
@@ -409,7 +442,8 @@ def probe_node(node, ssh=SSH, stdin_ssh=False):
     minor_txt, _, rest = rest.partition("@@APPS@@")
     app_txt, _, rest = rest.partition("@@PS@@")
     ps_txt, _, rest = rest.partition("@@CWD@@")
-    cwd_txt, _, sys_txt = rest.partition("@@SYS@@")
+    cwd_txt, _, rest = rest.partition("@@MEM@@")
+    mem_txt, _, sys_txt = rest.partition("@@SYS@@")
 
     # Slurm's GRES IDX is the /dev/nvidia<N> minor number, which is NOT the
     # nvidia-smi index -- on most nodes the two orderings differ. Join them
@@ -465,6 +499,11 @@ def probe_node(node, ssh=SSH, stdin_ssh=False):
             if f[2]:
                 procs[int(f[0])]["stdout"] = f[2]
 
+    for line in mem_txt.strip().splitlines():
+        f = line.split()
+        if len(f) == 2 and f[0].isdigit() and f[1].isdigit() and int(f[0]) in procs:
+            procs[int(f[0])]["ram_mb"] = int(f[1]) // 1024  # incl. child processes
+
     for line in app_txt.strip().splitlines():
         f = [x.strip() for x in line.split(",")]
         if len(f) < 3:
@@ -483,6 +522,10 @@ def probe_node(node, ssh=SSH, stdin_ssh=False):
         except ValueError:
             p["gpu_mem"] = 0
         g["procs"].append(p)
+
+    # Host RAM held by each GPU's processes (a pid on two GPUs counts on both).
+    for g in by_uuid.values():
+        g["ram_mb"] = sum(p.get("ram_mb", p.get("rss_mb", 0)) for p in g["procs"])
 
     return node, {"gpus": gpus, "sys": parse_sys(sys_txt)}
 
@@ -529,7 +572,11 @@ def all_gpu_holders():
         f = dict(re.findall(r"(\w+)=(\S*)", line))
         holder = {"jobid": f.get("JobId", "?"), "name": f.get("JobName", ""),
                   "user": re.sub(r"\(.*", "", f.get("UserId", "?")),
-                  "elapsed": f.get("RunTime", "")}
+                  "elapsed": f.get("RunTime", ""),
+                  # EndTime = start + TimeLimit (when Slurm will kill it at the latest)
+                  "end": f.get("EndTime", ""), "limit": f.get("TimeLimit", ""),
+                  "mem_req": mem_req(f["MinMemoryNode"]) if "MinMemoryNode" in f
+                  else mem_req(f.get("MinMemoryCPU"), f.get("NumCPUs"), per_cpu=True)}
         for m in re.finditer(r"Nodes=(\S+)\s+CPU_IDs=\S+.*?GRES=\S*?\(IDX:([\d,\-]+)\)", line):
             for node in expand_hostlist(m.group(1)):
                 for idx in expand_idx(m.group(2)):

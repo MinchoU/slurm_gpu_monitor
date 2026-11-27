@@ -261,6 +261,23 @@ def summary_fp(cl, job, g):
     return f"{cl['name']}|{job['jobid']}|{g['node']}|{','.join(pids)}"
 
 
+# Idle-GPU alerts. A GPU counts as idle when nothing substantial is on it:
+# util below 5% and the processes left (MPS daemons aside) hold less than
+# mem_mb of GPU memory together -- so "only nvidia-cuda-mps-server remains"
+# is idle, not busy. Overridable in config: idle_mem_mb, idle_alert_min.
+IDLE = {"mem_mb": 300, "alert_s": 30 * 60, "grace_s": 90}
+RAM = {"low_pct": 5.0}  # config ram_alert_pct; 0 = off
+
+
+def gpu_idle(g):
+    if (g.get("util") or 0) >= 5:
+        return False
+    work = [p for p in g.get("procs", []) if "nvidia-cuda-mps" not in (p.get("cmd") or "")]
+    if any(p.get("gpu_mem") is None for p in work):
+        return False  # memory unknown: assume it is a real run
+    return sum(p["gpu_mem"] for p in work) < IDLE["mem_mb"]
+
+
 def poll_once(cl, conn):
     t0 = time.time()
     snap = run_collector(cl, "" if cl.get("primary") else
@@ -274,8 +291,11 @@ def poll_once(cl, conn):
         for g in j.get("gpus", []):
             if g.get("error") or g.get("idx") is None:
                 continue
+            g["idle"] = gpu_idle(g)
+            # nproc is what the "last busy" query below keys on: 0 while idle
             rows.append((ts, pre + j["jobid"], g["node"], g["idx"], g["util"] or 0,
-                         g["mem_used"] or 0, len(g.get("procs", []))))
+                         g["mem_used"] or 0,
+                         0 if g["idle"] else max(1, len(g.get("procs", [])))))
     if rows:
         conn.executemany("INSERT INTO samples VALUES (?,?,?,?,?,?,?)", rows)
     conn.execute("DELETE FROM samples WHERE ts < ?", (ts - 24 * 3600,))
@@ -296,12 +316,17 @@ def poll_once(cl, conn):
             busy = conn.execute(
                 "SELECT MAX(ts) FROM samples WHERE jobid=? AND node=? AND gpu_idx=? "
                 "AND (nproc > 0 OR util >= 5)", key).fetchone()[0]
-            if g.get("procs"):
+            if not g["idle"]:
                 g["idle_for"] = 0
+                g["idle_since"] = ts
             elif busy:
                 g["idle_for"] = ts - busy
+                g["idle_since"] = busy
             else:
                 g["idle_for"] = None  # never seen busy in retained history
+                g["idle_since"] = conn.execute(
+                    "SELECT MIN(ts) FROM samples WHERE jobid=? AND node=? AND gpu_idx=?",
+                    key).fetchone()[0] or ts
 
     snap["poll_ms"] = int((time.time() - t0) * 1000)
     return snap
@@ -349,6 +374,108 @@ def alloc_events(old, new, label=""):
     return events
 
 
+def mins(sec):
+    m = int(sec // 60)
+    return f"{m}분" if m < 60 else (f"{m // 60}시간" + (f" {m % 60}분" if m % 60 else ""))
+
+
+class IdleWatch:
+    """Turns one cluster's snapshots into idle-GPU events:
+    - a run we were watching ended and its GPU has sat idle for grace_s
+    - a held GPU has been idle for alert_s (once per idle stretch)
+    GPUs already idle past alert_s when the server starts are not re-announced."""
+
+    def __init__(self, label):
+        self.label = label
+        self.st = {}       # (jobid, node, idx) -> {"busy", "ended", "long"}
+        self.first = True
+
+    def update(self, snap):
+        ts = snap["ts"]
+        ended, longs, live = {}, {}, set()
+        for j in snap["jobs"]:
+            if j["state"] != "RUNNING":
+                continue
+            for g in j.get("gpus", []):
+                if g.get("error") or g.get("idx") is None or "idle" not in g:
+                    continue
+                key = (j["jobid"], g["node"], g["idx"])
+                live.add(key)
+                st = self.st.get(key)
+                if not g["idle"]:
+                    self.st[key] = {"busy": True}
+                    continue
+                dur = ts - g.get("idle_since", ts)
+                if st is None:
+                    st = {"busy": False, "ended": True,
+                          "long": self.first and dur >= IDLE["alert_s"]}
+                elif st["busy"]:
+                    st = {"busy": False, "ended": False, "long": False}
+                self.st[key] = st
+                tag = (j["jobid"], j["name"])
+                if not st["ended"] and dur >= IDLE["grace_s"]:
+                    st["ended"] = True
+                    ended.setdefault(tag, set()).add(f"{g['node']}:{g['idx']}")
+                if not st["long"] and IDLE["alert_s"] and dur >= IDLE["alert_s"]:
+                    st["long"] = True
+                    longs.setdefault(tag, set()).add(f"{g['node']}:{g['idx']}")
+        # GPUs whose probe failed this round keep their state; returned ones go
+        for key in [k for k in self.st if k not in live and
+                    not any(j["jobid"] == k[0] and j["state"] == "RUNNING" for j in snap["jobs"])]:
+            del self.st[key]
+        self.first = False
+
+        def event(title, groups):
+            n = sum(len(v) for v in groups.values())
+            body = " / ".join(f"잡 {jid} ({name}) · {describe(gs)}"
+                              for (jid, name), gs in sorted(groups.items()))
+            t = title.format(n=n)
+            return {"title": f"[{self.label}] {t}" if self.label else t, "body": body}
+
+        out = []
+        if ended:
+            out.append(event("run 종료 — GPU {n}개 놀고 있음", ended))
+        if longs:
+            out.append(event("GPU {n}개 " + mins(IDLE["alert_s"]) + "째 유휴", longs))
+        return out
+
+
+class RamWatch:
+    """Host-RAM alarm for the nodes in a snapshot: fires once when a node's
+    available memory drops under RAM["low_pct"] of total, re-arms once it is
+    back above twice that. Names the GPUs holding the most RAM."""
+
+    def __init__(self, label):
+        self.label = label
+        self.low = set()
+
+    def update(self, snap):
+        out = []
+        for nd in snap.get("shared_nodes", []):
+            sys_ = nd.get("sys")
+            if not sys_ or not sys_.get("mem_total_gb") or not RAM["low_pct"]:
+                continue
+            pct = 100.0 * sys_["mem_avail_gb"] / sys_["mem_total_gb"]
+            node = nd["node"]
+            if pct >= 2 * RAM["low_pct"]:
+                self.low.discard(node)
+            elif pct < RAM["low_pct"] and node not in self.low:
+                self.low.add(node)
+                top = sorted((g for g in nd.get("gpus", []) if g.get("ram_mb")),
+                             key=lambda g: -g["ram_mb"])[:4]
+                def who(g):
+                    if g.get("mine"):
+                        return "나"
+                    if g.get("slurm"):
+                        return g["slurm"]["user"]
+                    return ",".join(sorted({p["user"] for p in g.get("procs", [])})) or "?"
+                body = " / ".join(f"GPU {g['idx']} {who(g)} {g['ram_mb'] / 1024:.0f}G" for g in top)
+                t = f"{node} RAM 부족 — 여유 {sys_['mem_avail_gb']:.0f}G ({pct:.0f}%)"
+                out.append({"title": f"[{self.label}] {t}" if self.label else t,
+                            "body": body or "GPU 프로세스 외 사용량"})
+        return out
+
+
 def emit_events(events):
     # The .app wrapper reads these lines and turns them into macOS notifications
     # (only if the user enabled them); in a terminal they are just a log.
@@ -366,6 +493,8 @@ def poller(cl, slot, interval, wake_q):
     announced = None  # allocation state last reported (None until first poll)
     seen = None       # previous poll's allocation state
     label = "" if cl.get("primary") and not state["clusters"] else cl["name"]
+    idle = IdleWatch(label)
+    ram = RamWatch(label)
     while True:
         try:
             snap = poll_once(cl, conn)
@@ -381,6 +510,7 @@ def poller(cl, slot, interval, wake_q):
                 emit_events(alloc_events(announced, cur, label))
                 announced = cur
             seen = cur
+            emit_events(idle.update(snap) + ram.update(snap))
         except Exception as e:  # noqa: BLE001
             with state_lock:
                 slot["error"] = f"{type(e).__name__}: {e}"
@@ -539,6 +669,180 @@ def summarizer(slots, cfg):
                 state["summary_error"] = f"요약 실패: {type(e).__name__}: {e}"[:300]
 
 
+# ---------------------------------------------------------------------------
+# "Ask Claude" panel: a chat with headless Claude Code that sees the current
+# snapshot and may run read-only cluster commands through ask_tool.py (its only
+# allowed Bash prefix). Follow-up questions resume the same Claude session.
+
+ASK_SYSTEM = """너는 SLURM GPU Monitor 대시보드 안의 상담 창이다. 사용자({user})가 자기 GPU 잡·할당·대기 이유·클러스터 현황을 물어보면 한국어로 간결하게 답한다.
+
+도구: Bash로 아래 형식의 명령 하나만 실행할 수 있다(다른 명령은 거부된다). 읽기 전용이다.
+  {tool} <클러스터> <명령> [인자...]
+  클러스터: {clusters}
+  명령: squeue sinfo sprio sshare sacct sstat, scontrol show ..., sacctmgr show ..., tail/head/ls/cat/wc(클러스터 파일 보기), id date uptime df
+  예) {tool} "{first}" squeue -u {user} -o "%i %P %q %T %r %b %S"
+      {tool} "{first}" scontrol show job 12345
+      {tool} "{first}" scontrol show assoc_mgr flags=qos qos=base_qos
+파이프(|)·리다이렉트·$( )는 쓰지 말고, 필터는 명령 자체의 옵션으로 걸어라. 잡 취소·할당 같은 변경은 할 수 없으니 필요하면 대시보드 버튼이나 명령어를 안내하라.
+
+알아둘 사실:
+- Yonsei AI: PrivateData=jobs라 남의 잡은 squeue에 안 보인다. 남의 노드에 ssh 불가. SelectTypeParameters=CR_CORE(메모리는 할당 자원 아님, ReqTRES의 mem=…은 무시해도 됨).
+- Slurm 잡 Reason은 스케줄러가 그 잡을 다시 평가할 때만 갱신되어 오래된 값이 남아 있을 수 있다(예: QOSMaxGRESPerUser인데 실제 사용량은 한도 미만). assoc_mgr의 사용량 괄호값으로 확인하라.
+- 우선순위 = fairshare가 지배적. sshare/sprio로 확인.
+- RLLab(node01/node100 L40S, node200 B200): PrivateData=none, fair-tree.
+- 대시보드의 '여유'는 'Slurm 할당·프로세스 없음'을 뜻한다(남의 할당이 안 보이는 Yonsei에선 실제로 비어 있지 않을 수 있음).
+
+아래는 대시보드가 방금 수집한 스냅샷(JSON 요약)이다. 이걸로 답할 수 있으면 도구 없이 답하고, 최신 상태나 상세가 필요하면 도구를 써라. 답은 핵심부터, 근거 수치와 함께, 짧게."""
+
+asks = {}  # id -> {"status", "events": [...], "session", "busy"}
+ask_seq = [0]
+
+
+def ask_hosts():
+    return {name: {"host": cl["host"], "stdin": not cl.get("primary")}
+            for name, (cl, _) in CLUSTERS.items()}
+
+
+def compact_snapshot(snap):
+    if not snap:
+        return None
+    def gpu(g):
+        return {**{k: g.get(k) for k in ("node", "idx", "name", "util", "mem_used", "mem_total", "idle_for")},
+            "procs": [{"user": p.get("user"), "pid": p.get("pid"),
+                       "cmd": str(p.get("cmd") or p.get("cmdline") or "")[:160]} for p in g.get("procs") or []]}
+    out = {k: snap.get(k) for k in ("ts", "user", "whole_cluster", "partitions", "limits", "queue", "fairshare")}
+    out["jobs"] = [{**{k: v for k, v in j.items() if k != "gpus"}, "gpus": [gpu(g) for g in j.get("gpus") or []]}
+                   for j in snap.get("jobs") or []]
+    out["cluster"] = snap.get("cluster")
+    out["nodes"] = [{"node": nd.get("node"), "sys": nd.get("sys"), "gpus": [
+        {"idx": g.get("idx"), "util": g.get("util"), "mem_used": g.get("mem_used"), "mem_total": g.get("mem_total"),
+         "mine": g.get("mine"), "slurm_user": (g.get("slurm") or {}).get("user"),
+         "slurm_job": (g.get("slurm") or {}).get("jobid"),
+         "proc_users": sorted({p.get("user") for p in g.get("procs") or []})} for g in nd.get("gpus") or []]}
+        for nd in snap.get("shared_nodes") or []]
+    return out
+
+
+def ask_context():
+    with state_lock:
+        snaps = {name: compact_snapshot(slot.get("snapshot")) for name, (_, slot) in CLUSTERS.items()}
+    s = json.dumps(snaps, ensure_ascii=False, separators=(",", ":"))
+    return s[:120000]
+
+
+def ask_event(a, kind, text):
+    with state_lock:
+        a["events"].append({"kind": kind, "text": text, "t": time.time()})
+
+
+def ask_run(a, question, cfg):
+    binary = claude_bin(cfg)
+    if not binary:
+        ask_event(a, "error", "claude CLI를 찾을 수 없음 (설정 'claude'에 경로 지정)")
+        return
+    tool = f"{sys.executable} {os.path.join(HERE, 'ask_tool.py')}"
+    with state_lock:
+        user = (state.get("snapshot") or {}).get("user") or ""
+    names = list(CLUSTERS)
+    system = ASK_SYSTEM.format(user=user, tool=tool, clusters=", ".join(f'"{n}"' for n in names),
+                               first=names[0] if names else "")
+    prompt = question
+    if not a["session"]:
+        prompt = f"[대시보드 스냅샷 {time.strftime('%Y-%m-%d %H:%M:%S')}]\n{ask_context()}\n\n[질문]\n{question}"
+    else:
+        prompt = f"[{time.strftime('%H:%M:%S')}]\n{question}"
+    argv = [binary, "-p", "--model", cfg.get("ask_model") or "sonnet",
+            "--output-format", "stream-json", "--verbose",
+            "--tools", "Bash", "--allowedTools", f"Bash({tool}:*)",
+            "--setting-sources", "", "--strict-mcp-config",
+            "--append-system-prompt", system]
+    if a["session"]:
+        argv += ["--resume", a["session"]]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CLAUDE_CODE_"))}
+    env["GPUMON_ASK_HOSTS"] = json.dumps(ask_hosts())
+    cwd = os.path.join(os.path.dirname(CONFIG_PATH), "ask")
+    os.makedirs(cwd, exist_ok=True)
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=env, cwd=cwd)
+    with state_lock:
+        a["proc"] = p
+    p.stdin.write(prompt.encode("utf-8"))
+    p.stdin.close()
+    got_answer = False
+    for raw in p.stdout:
+        try:
+            ev = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if ev.get("session_id"):
+            a["session"] = ev["session_id"]
+        t = ev.get("type")
+        if t == "assistant":
+            for b in (ev.get("message") or {}).get("content") or []:
+                if b.get("type") == "text" and b.get("text", "").strip():
+                    ask_event(a, "text", b["text"])
+                    got_answer = True
+                elif b.get("type") == "tool_use":
+                    cmd = (b.get("input") or {}).get("command", "")
+                    ask_event(a, "tool", cmd.replace(tool, "▸").strip())
+        elif t == "user":
+            for b in (ev.get("message") or {}).get("content") or []:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    c = b.get("content")
+                    if isinstance(c, list):
+                        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+                    ask_event(a, "result", str(c or "")[:4000])
+        elif t == "result":
+            if ev.get("is_error") and not got_answer:
+                ask_event(a, "error", str(ev.get("result") or ev.get("subtype") or "실패")[:500])
+            elif not got_answer and ev.get("result"):
+                ask_event(a, "text", ev["result"])
+            if ev.get("total_cost_usd") is not None:
+                with state_lock:
+                    a["cost"] = (a.get("cost") or 0) + ev["total_cost_usd"]
+    p.wait()
+    err = p.stderr.read().decode("utf-8", "replace").strip()
+    if p.returncode not in (0, None) and not got_answer and not a.get("stopped"):
+        ask_event(a, "error", (err or f"claude exit {p.returncode}")[-500:])
+
+
+def ask_start(body):
+    q = str(body.get("question") or "").strip()
+    if not q:
+        raise ValueError("질문이 비어 있습니다")
+    aid = body.get("id")
+    with state_lock:
+        a = asks.get(aid) if aid else None
+        if a is None:
+            ask_seq[0] += 1
+            aid = f"a{ask_seq[0]}"
+            a = asks[aid] = {"id": aid, "status": "idle", "events": [], "session": None}
+        if a["status"] == "running":
+            raise ValueError("이전 질문에 아직 답하는 중입니다")
+        a.update(status="running", stopped=False)
+        a["events"].append({"kind": "user", "text": q, "t": time.time()})
+    def work():
+        try:
+            ask_run(a, q, load_config())
+        except Exception as e:  # noqa: BLE001
+            ask_event(a, "error", f"{type(e).__name__}: {e}")
+        finally:
+            with state_lock:
+                a["status"] = "idle"
+                a.pop("proc", None)
+    threading.Thread(target=work, daemon=True).start()
+    return aid
+
+
+def ask_view(aid, since):
+    with state_lock:
+        a = asks.get(aid)
+        if a is None:
+            return {"error": "없는 대화"}
+        return {"id": aid, "status": a["status"], "events": a["events"][since:],
+                "n": len(a["events"]), "cost": a.get("cost")}
+
+
 def release_spec(name, jobid):
     cl, slot = CLUSTERS[name]
     with state_lock:
@@ -667,6 +971,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, "forbidden", "text/plain")
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            if self.path == "/api/ask":
+                return self._send(200, json.dumps({"ok": True, "id": ask_start(body)}), "application/json")
+            if self.path == "/api/ask/stop":
+                with state_lock:
+                    a = asks.get(body.get("id")) or {}
+                    p = a.get("proc")
+                    a["stopped"] = True
+                if p:
+                    p.terminate()
+                return self._send(200, '{"ok":true}', "application/json")
             if self.path in ("/api/alloc", "/api/alloc/check"):
                 cl, slot = CLUSTERS[body["cluster"]]
                 spec = {k: str(body.get(k, "")).strip() for k in
@@ -714,6 +1028,11 @@ class Handler(BaseHTTPRequestHandler):
             with state_lock:  # tasks mutate from worker threads: serialize under the lock
                 body = json.dumps(state)
             self._send(200, body, "application/json")
+        elif self.path.startswith("/api/ask/poll"):
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(self.path).query)
+            out = ask_view(qs.get("id", [""])[0], int(qs.get("since", ["0"])[0] or 0))
+            self._send(200, json.dumps(out, ensure_ascii=False), "application/json")
         elif self.path.startswith("/api/refresh"):
             wake_all()
             self._send(200, '{"ok":true}', "application/json")
@@ -880,7 +1199,14 @@ def main():
     state["host"] = s["host"]
     state["name"] = s["name"]
     state["interval"] = s["interval"]
-    state["notify"] = bool(load_config().get("notify"))
+    cfg = load_config()
+    state["notify"] = bool(cfg.get("notify"))
+    if cfg.get("idle_mem_mb") is not None:
+        IDLE["mem_mb"] = float(cfg["idle_mem_mb"])
+    if cfg.get("ram_alert_pct") is not None:
+        RAM["low_pct"] = float(cfg["ram_alert_pct"])
+    if cfg.get("idle_alert_min") is not None:
+        IDLE["alert_s"] = 60 * float(cfg["idle_alert_min"])  # 0 = no long-idle alert
     srv, port = bind(s["port"])
     slots = [(primary_cluster(s), state)]
     state["host"] = slots[0][0]["host"]
